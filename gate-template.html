@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://accounts.google.com https://apis.google.com; style-src 'unsafe-inline' https://accounts.google.com; font-src data:; img-src data: blob: https://*.googleusercontent.com https://ssl.gstatic.com https://www.gstatic.com; connect-src https://www.googleapis.com https://accounts.google.com https://script.google.com https://script.googleusercontent.com; frame-src https://accounts.google.com https://docs.google.com; base-uri 'none'; form-action 'none'; object-src 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <title>E&amp;D Notes</title>
@@ -52,6 +53,7 @@
 <script>
 (function () {
   'use strict';
+  if (window.top !== window.self) { document.documentElement.textContent = 'E&D Notes cannot be opened inside another page.'; return; }
   var P = /*PAYLOAD*/null;
   var REM = 'ed-notes-gate';
   var IDLE_MS = 30 * 60 * 1000;
@@ -62,18 +64,51 @@
     document.cookie = COOKIE + '=1; path=/; SameSite=Strict' + (location.protocol === 'https:' ? '; Secure' : '');
     try { localStorage.setItem('ed-notes-active', String(Date.now())); } catch (e) {}
   }
+  var SEAL = 'ed-notes-sealed';
+  var KEEP = /^ed-notes-(gate|active|unsynced|sealed)$/;
   // Browser closed, or not used for 30 minutes: sign out. If some changes never reached
-  // Google Drive, keep them (only ask for the password again) so they upload on next open.
-  (function expire() {
+  // Google Drive, keep them, but locked: they are encrypted with the page key and the key is
+  // forgotten, so only the password opens them again. They upload on the next open.
+  async function expire() {
     try {
       var last = +localStorage.getItem('ed-notes-active') || 0;
       if (hasSession() && !(last && Date.now() - last > IDLE_MS)) return;
-      if (localStorage.getItem('ed-notes-unsynced')) { localStorage.removeItem(REM); return; }
-      localStorage.removeItem('ed-notes-v1');
-      Object.keys(localStorage).forEach(function (k) { if (/^ed-notes/.test(k)) localStorage.removeItem(k); });
+      if (localStorage.getItem('ed-notes-unsynced')) {
+        try { await seal(); } catch (e) {}
+        localStorage.removeItem(REM);
+        return;
+      }
+      Object.keys(localStorage).forEach(function (k) { if (/^ed-notes/.test(k) && k !== SEAL) localStorage.removeItem(k); });
       indexedDB.deleteDatabase('ed-notes-file');
     } catch (e) {}
-  })();
+  }
+  async function aesKey(raw, use) { return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, [use]); }
+  async function seal() {
+    var r = JSON.parse(localStorage.getItem(REM) || 'null');
+    if (!r || !r.k || r.salt !== P.salt) return;
+    var data = {}, n = 0;
+    var old = JSON.parse(localStorage.getItem(SEAL) || 'null');
+    if (old) {
+      if (old.salt !== P.salt) return; // locked with an older password: leave everything as it is
+      var prev = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(old.iv) }, await aesKey(b64(r.k), 'decrypt'), b64(old.ct));
+      data = JSON.parse(new TextDecoder().decode(prev));
+    }
+    Object.keys(localStorage).forEach(function (k) { if (/^ed-notes/.test(k) && !KEEP.test(k)) { data[k] = localStorage.getItem(k); n++; } });
+    if (!n) return;
+    var iv = crypto.getRandomValues(new Uint8Array(12));
+    var ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, await aesKey(b64(r.k), 'encrypt'), new TextEncoder().encode(JSON.stringify(data)));
+    localStorage.setItem(SEAL, JSON.stringify({ salt: P.salt, iv: toB64(iv), ct: toB64(ct) })); // throws if storage is full: then nothing is removed
+    Object.keys(data).forEach(function (k) { localStorage.removeItem(k); });
+  }
+  // after the right password: put the locked notes back so the app can upload them
+  async function unseal(raw) {
+    var s = JSON.parse(localStorage.getItem(SEAL) || 'null');
+    if (!s || s.salt !== P.salt) return;
+    var pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(s.iv) }, await aesKey(raw, 'decrypt'), b64(s.ct));
+    var data = JSON.parse(new TextDecoder().decode(pt));
+    Object.keys(data).forEach(function (k) { localStorage.setItem(k, data[k]); });
+    localStorage.removeItem(SEAL);
+  }
   function b64(s) { var b = atob(s), u = new Uint8Array(b.length); for (var i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; }
   function toB64(buf) { var u = new Uint8Array(buf), s = ''; for (var i = 0; i < u.length; i++) s += String.fromCharCode(u[i]); return btoa(s); }
   async function derive(pw) {
@@ -98,17 +133,18 @@
     go.disabled = true;
     return;
   }
+  var ready = expire();
   // remembered on this computer?
-  try {
-    var r = JSON.parse(localStorage.getItem(REM) || 'null');
-    if (r && r.salt === P.salt && r.k) {
-      f.hidden = true;
-      unlock(b64(r.k)).then(function (html) { startSession(); show(html); }, function () {
-        try { localStorage.removeItem(REM); } catch (e) {}
-        f.hidden = false;
-      });
-    }
-  } catch (e) {}
+  f.hidden = true;
+  ready.then(function () {
+    var r = null;
+    try { r = JSON.parse(localStorage.getItem(REM) || 'null'); } catch (e) {}
+    if (!(r && r.salt === P.salt && r.k)) { f.hidden = false; document.getElementById('pw').focus(); return; }
+    unlock(b64(r.k)).then(function (html) { startSession(); show(html); }, function () {
+      try { localStorage.removeItem(REM); } catch (e) {}
+      f.hidden = false;
+    });
+  });
   f.addEventListener('submit', async function (e) {
     e.preventDefault();
     var pw = document.getElementById('pw').value;
@@ -117,6 +153,8 @@
     try {
       var raw = await derive(pw);
       var html = await unlock(raw);
+      await ready;
+      try { await unseal(raw); } catch (e3) {}
       try { localStorage.setItem(REM, JSON.stringify({ salt: P.salt, k: toB64(raw) })); } catch (e2) {}
       startSession();
       show(html);
