@@ -75,12 +75,66 @@
       if (hasSession() && !(last && Date.now() - last > IDLE_MS)) return;
       if (localStorage.getItem('ed-notes-unsynced')) {
         try { await seal(); } catch (e) {}
+        try {
+          var k = JSON.parse(localStorage.getItem(REM) || 'null');
+          if (k && k.k && k.salt === P.salt) await sealPics(b64(k.k));
+        } catch (e) {}
         localStorage.removeItem(REM);
         return;
       }
       Object.keys(localStorage).forEach(function (k) { if (/^ed-notes/.test(k) && k !== SEAL) localStorage.removeItem(k); });
       indexedDB.deleteDatabase('ed-notes-file');
+      await wipePics();
     } catch (e) {}
+  }
+  /* original pictures live in IndexedDB; locked ones are stored encrypted under "x:" + id */
+  async function pics(work) {
+    var d = await new Promise(function (res, rej) {
+      var r = indexedDB.open('ed-notes-pics', 1);
+      r.onupgradeneeded = function () { r.result.createObjectStore('p'); };
+      r.onsuccess = function () { res(r.result); };
+      r.onerror = function () { rej(r.error); };
+    });
+    function tx(mode, fn) {
+      return new Promise(function (res, rej) {
+        var t = d.transaction('p', mode), r = fn(t.objectStore('p'));
+        t.oncomplete = function () { res(r && r.result); };
+        t.onerror = t.onabort = function () { rej(t.error); };
+      });
+    }
+    try { await work(tx); } finally { d.close(); }
+  }
+  async function wipePics() {
+    var locked = localStorage.getItem(SEAL); // notes still locked with an older password keep their pictures
+    await pics(async function (tx) {
+      var ids = await tx('readonly', function (s) { return s.getAllKeys(); });
+      await tx('readwrite', function (s) { ids.forEach(function (k) { if (!locked || k.indexOf('x:') !== 0) s.delete(k); }); });
+    });
+  }
+  async function sealPics(raw) {
+    var key = await aesKey(raw, 'encrypt');
+    await pics(async function (tx) {
+      var ids = (await tx('readonly', function (s) { return s.getAllKeys(); })).filter(function (k) { return k.indexOf('x:') !== 0; });
+      for (var i = 0; i < ids.length; i++) await (async function (id) {
+        var rec = await tx('readonly', function (s) { return s.get(id); });
+        var iv = crypto.getRandomValues(new Uint8Array(12));
+        var ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, key, rec.b);
+        // swapped in one step, so a picture is never lost halfway
+        await tx('readwrite', function (s) { s.put({ t: rec.t, salt: P.salt, iv: iv, ct: ct }, 'x:' + id); return s.delete(id); });
+      })(ids[i]);
+    });
+  }
+  async function unsealPics(raw) {
+    var key = await aesKey(raw, 'decrypt');
+    await pics(async function (tx) {
+      var ids = (await tx('readonly', function (s) { return s.getAllKeys(); })).filter(function (k) { return k.indexOf('x:') === 0; });
+      for (var i = 0; i < ids.length; i++) await (async function (id) {
+        var rec = await tx('readonly', function (s) { return s.get(id); });
+        if (rec.salt !== P.salt) return; // locked with an older password
+        var b = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: rec.iv }, key, rec.ct);
+        await tx('readwrite', function (s) { s.put({ t: rec.t, b: b }, id.slice(2)); return s.delete(id); });
+      })(ids[i]);
+    });
   }
   async function aesKey(raw, use) { return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, [use]); }
   async function seal() {
@@ -155,6 +209,7 @@
       var html = await unlock(raw);
       await ready;
       try { await unseal(raw); } catch (e3) {}
+      try { await unsealPics(raw); } catch (e4) {}
       try { localStorage.setItem(REM, JSON.stringify({ salt: P.salt, k: toB64(raw) })); } catch (e2) {}
       startSession();
       show(html);
